@@ -109,6 +109,25 @@ def testSubprocessParameter_whenProcessingLogs_beValid(
     assert args[3] == "--json"
 
 
+def testTruffleHog_whenLogsMessageHasBatchedLines_storeEachLineOnce(
+    trufflehog_agent_file: trufflehog_agent.TruffleHogAgent,
+    agent_persist_mock: dict[str | bytes, set[bytes]],
+) -> None:
+    """The log collector joins up to 500 device log lines in one message; each
+    line is stored on its own in the logs set, so duplicate lines are kept once."""
+    msg = message.Message.from_data(
+        selector="v3.capture.logs",
+        data={"message": "app started\nuser logged in\napp started"},
+    )
+
+    trufflehog_agent_file.process(msg)
+
+    assert agent_persist_mock[trufflehog_agent.LOGS_SET_KEY] == {
+        b"app started",
+        b"user logged in",
+    }
+
+
 def testSubprocessParameter_whenProcessingRequestResponse_beValid(
     scan_message_request_response: message.Message,
     trufflehog_agent_file: trufflehog_agent.TruffleHogAgent,
