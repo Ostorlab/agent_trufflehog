@@ -4,7 +4,7 @@ conftest for trufflehog agent tests
 
 import json
 import pathlib
-import random
+import socket
 from collections.abc import Callable
 
 import pytest
@@ -14,6 +14,17 @@ from ostorlab.runtimes import definitions as runtime_definitions
 from ostorlab.utils import definitions as utils_definitions
 
 from agent import trufflehog_agent
+
+
+def _free_port() -> int:
+    """A port no other server is listening on, picked by the OS.
+
+    A random port could already be taken by the health check server of another agent in the same test run.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("", 0))
+        port: int = sock.getsockname()[1]
+        return port
 
 
 @pytest.fixture
@@ -108,7 +119,7 @@ def trufflehog_agent_file(
             bus_url="NA",
             bus_exchange_topic="NA",
             args=[],
-            healthcheck_port=random.randint(5000, 6000),
+            healthcheck_port=_free_port(),
             redis_url="redis://guest:guest@localhost:6379",
         )
         agent_object = trufflehog_agent.TruffleHogAgent(definition, settings)
@@ -133,7 +144,7 @@ def trufflehog_agent_file_with_exclude_path_regexes(
                     value=json.dumps([r"^/workspace(/|$)"]).encode(),
                 )
             ],
-            healthcheck_port=random.randint(5000, 6000),
+            healthcheck_port=_free_port(),
             redis_url="redis://guest:guest@localhost:6379",
         )
         agent_object = trufflehog_agent.TruffleHogAgent(definition, settings)
@@ -198,7 +209,7 @@ def trufflehog_agent_with_scope_factory(
                         value=json.dumps(scope_urls_regex).encode(),
                     )
                 ],
-                healthcheck_port=random.randint(5000, 6000),
+                healthcheck_port=_free_port(),
                 redis_url="redis://guest:guest@localhost:6379",
             )
             return trufflehog_agent.TruffleHogAgent(definition, settings)
