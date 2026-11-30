@@ -514,9 +514,22 @@ class TruffleHogAgent(
         elif message.selector.startswith("v3.capture.logs"):
             content = message.data.get("message", "")
             if content is not None:
-                cmd_output, combined_content = self._process_logs(
-                    content.encode("utf-8"), force_process=False
-                )
+                # The log collector sends up to 500 device log lines per message, joined
+                # with a new line. Each line is stored on its own as before batching.
+                for log_line in content.split("\n"):
+                    if len(log_line) == 0:
+                        continue
+                    line_output, line_content = self._process_logs(
+                        log_line.encode("utf-8"), force_process=False
+                    )
+                    if line_output is not None:
+                        # Report each scan right away, so a second scan in the same message can't drop its findings.
+                        self._report_vulnz(
+                            self._process_scanner_output(line_output),
+                            message,
+                            line_content,
+                            scan_root,
+                        )
         elif message.selector == "v3.report.event.scan.done":
             logger.info("Processing scan done message.")
             cmd_output, combined_content = self._process_logs(

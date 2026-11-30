@@ -109,6 +109,52 @@ def testSubprocessParameter_whenProcessingLogs_beValid(
     assert args[3] == "--json"
 
 
+def testTruffleHog_whenLogsMessageHasBatchedLines_storeEachLineOnce(
+    trufflehog_agent_file: trufflehog_agent.TruffleHogAgent,
+    agent_persist_mock: dict[str | bytes, set[bytes]],
+) -> None:
+    """The log collector joins up to 500 device log lines in one message; each
+    line is stored on its own in the logs set, so duplicate lines are kept once."""
+    msg = message.Message.from_data(
+        selector="v3.capture.logs",
+        data={"message": "app started\nuser logged in\napp started"},
+    )
+
+    trufflehog_agent_file.process(msg)
+
+    assert agent_persist_mock[trufflehog_agent.LOGS_SET_KEY] == {
+        b"app started",
+        b"user logged in",
+    }
+
+
+def testTruffleHog_whenLogsMessageTriggersTwoScans_reportsBothScans(
+    trufflehog_agent_file: trufflehog_agent.TruffleHogAgent,
+    agent_persist_mock: dict[str | bytes, set[bytes]],
+    agent_mock: list[message.Message],
+    mocker: plugin.MockerFixture,
+) -> None:
+    """When one message fills the logs set twice, the findings of both scans are reported."""
+    mocker.patch("agent.trufflehog_agent.MAX_LOGS_BATCH_SIZE", 2)
+    mocker.patch(
+        "subprocess.check_output",
+        return_value=b'{"Verified":true,"Raw":"secret","Redacted":"secret","DetectorName":"test"}\n',
+    )
+    msg = message.Message.from_data(
+        selector="v3.capture.logs",
+        data={"message": "line 1\nline 2\nline 3\nline 4"},
+    )
+
+    trufflehog_agent_file.process(msg)
+
+    reported_logs = [
+        set(vuln.data["vulnerability_location"]["metadata"][0]["value"].split("\n"))
+        for vuln in agent_mock
+    ]
+    assert all(vuln.selector == "v3.report.vulnerability" for vuln in agent_mock)
+    assert reported_logs == [{"line 1", "line 2"}, {"line 3", "line 4"}]
+
+
 def testSubprocessParameter_whenProcessingRequestResponse_beValid(
     scan_message_request_response: message.Message,
     trufflehog_agent_file: trufflehog_agent.TruffleHogAgent,
