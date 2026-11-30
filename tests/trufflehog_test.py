@@ -131,12 +131,15 @@ def testTruffleHog_whenLogsMessageHasBatchedLines_storeEachLineOnce(
 def testTruffleHog_whenLogsMessageTriggersTwoScans_reportsBothScans(
     trufflehog_agent_file: trufflehog_agent.TruffleHogAgent,
     agent_persist_mock: dict[str | bytes, set[bytes]],
+    agent_mock: list[message.Message],
     mocker: plugin.MockerFixture,
 ) -> None:
     """When one message fills the logs set twice, the findings of both scans are reported."""
     mocker.patch("agent.trufflehog_agent.MAX_LOGS_BATCH_SIZE", 2)
-    mocker.patch("subprocess.check_output", return_value=b"")
-    report_vulnz_mock = mocker.patch.object(trufflehog_agent_file, "_report_vulnz")
+    mocker.patch(
+        "subprocess.check_output",
+        return_value=b'{"Verified":true,"Raw":"secret","Redacted":"secret","DetectorName":"test"}\n',
+    )
     msg = message.Message.from_data(
         selector="v3.capture.logs",
         data={"message": "line 1\nline 2\nline 3\nline 4"},
@@ -144,10 +147,12 @@ def testTruffleHog_whenLogsMessageTriggersTwoScans_reportsBothScans(
 
     trufflehog_agent_file.process(msg)
 
-    reported_contents = [
-        set(call.args[2].split(b"\n")) for call in report_vulnz_mock.call_args_list
+    reported_logs = [
+        set(vuln.data["vulnerability_location"]["metadata"][0]["value"].split("\n"))
+        for vuln in agent_mock
     ]
-    assert reported_contents == [{b"line 1", b"line 2"}, {b"line 3", b"line 4"}]
+    assert all(vuln.selector == "v3.report.vulnerability" for vuln in agent_mock)
+    assert reported_logs == [{"line 1", "line 2"}, {"line 3", "line 4"}]
 
 
 def testSubprocessParameter_whenProcessingRequestResponse_beValid(
