@@ -228,6 +228,54 @@ def testTruffleHog_whenLogsMessageHasNoApp_reportsTheSecretWithoutAsset(
     }
 
 
+def testTruffleHog_whenBatchHoldsLinesOfTwoApps_reportsEachSecretOnItsApp(
+    trufflehog_agent_file: trufflehog_agent.TruffleHogAgent,
+    agent_persist_mock: dict[str | bytes, set[bytes]],
+    agent_mock: list[message.Message],
+    mocker: plugin.MockerFixture,
+) -> None:
+    mocker.patch(
+        "subprocess.check_output",
+        return_value=b'{"Verified":true,"Raw":"secret","Redacted":"secret","DetectorName":"test"}\n',
+    )
+    android_message = message.Message.from_data(
+        selector="v3.capture.logs",
+        data={
+            "message": "android token=secret",
+            "android_metadata": {"package_name": "com.example.android"},
+        },
+    )
+    ios_message = message.Message.from_data(
+        selector="v3.capture.logs",
+        data={
+            "message": "ios token=secret",
+            "ios_metadata": {"bundle_id": "com.example.ios"},
+        },
+    )
+    scan_done_message = message.Message.from_data(
+        selector="v3.report.event.scan.done", data={}
+    )
+
+    trufflehog_agent_file.process(android_message)
+    trufflehog_agent_file.process(ios_message)
+    trufflehog_agent_file.process(scan_done_message)
+
+    locations = sorted(
+        (vuln.data["vulnerability_location"] for vuln in agent_mock),
+        key=lambda location: location["metadata"][0]["value"],
+    )
+    assert locations == [
+        {
+            "android_store": {"package_name": "com.example.android"},
+            "metadata": [{"type": "LOG", "value": "android token=secret"}],
+        },
+        {
+            "ios_store": {"bundle_id": "com.example.ios"},
+            "metadata": [{"type": "LOG", "value": "ios token=secret"}],
+        },
+    ]
+
+
 def testTruffleHog_whenSameSecretInTwoLogBatches_reportsItWithOneDna(
     trufflehog_agent_file: trufflehog_agent.TruffleHogAgent,
     agent_persist_mock: dict[str | bytes, set[bytes]],
