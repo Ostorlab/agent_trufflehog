@@ -3,12 +3,25 @@
 import logging
 import pathlib
 from collections.abc import Callable
+from typing import Any
 
 import pytest
 from ostorlab.agent.message import message
 from pytest_mock import plugin
 
 from agent import trufflehog_agent
+
+
+def _logs_message(log_lines: str, app_metadata: dict[str, Any]) -> message.Message:
+    """A v3.capture.logs message naming its app, as the agent receives it.
+
+    ostorlab releases before Ostorlab/oxo#1433 can't serialize the app metadata, so it is set on the decoded data.
+    """
+    logs_message = message.Message.from_data(
+        selector="v3.capture.logs", data={"message": log_lines}
+    )
+    logs_message.data.update(app_metadata)
+    return logs_message
 
 
 def testTruffleHog_whenFileHasFinding_reportVulnerabilities(
@@ -184,10 +197,7 @@ def testTruffleHog_whenLogsMessageNamesTheApp_reportsTheSecretOnTheApp(
         "subprocess.check_output",
         return_value=b'{"Verified":true,"Raw":"secret","Redacted":"secret","DetectorName":"test"}\n',
     )
-    logs_message = message.Message.from_data(
-        selector="v3.capture.logs",
-        data={"message": "token=secret", **app_metadata},
-    )
+    logs_message = _logs_message("token=secret", app_metadata)
     scan_done_message = message.Message.from_data(
         selector="v3.report.event.scan.done", data={}
     )
@@ -238,19 +248,12 @@ def testTruffleHog_whenBatchHoldsLinesOfTwoApps_reportsEachSecretOnItsApp(
         "subprocess.check_output",
         return_value=b'{"Verified":true,"Raw":"secret","Redacted":"secret","DetectorName":"test"}\n',
     )
-    android_message = message.Message.from_data(
-        selector="v3.capture.logs",
-        data={
-            "message": "android token=secret",
-            "android_metadata": {"package_name": "com.example.android"},
-        },
+    android_message = _logs_message(
+        "android token=secret",
+        {"android_metadata": {"package_name": "com.example.android"}},
     )
-    ios_message = message.Message.from_data(
-        selector="v3.capture.logs",
-        data={
-            "message": "ios token=secret",
-            "ios_metadata": {"bundle_id": "com.example.ios"},
-        },
+    ios_message = _logs_message(
+        "ios token=secret", {"ios_metadata": {"bundle_id": "com.example.ios"}}
     )
     scan_done_message = message.Message.from_data(
         selector="v3.report.event.scan.done", data={}
@@ -287,13 +290,9 @@ def testTruffleHog_whenSameSecretInTwoLogBatches_reportsItWithOneDna(
         "subprocess.check_output",
         return_value=b'{"Verified":true,"Raw":"secret","Redacted":"secret","DetectorName":"test"}\n',
     )
-    logs_message = message.Message.from_data(
-        selector="v3.capture.logs",
-        data={
-            "message": "10:00 token=secret\n10:00 app started\n"
-            "10:05 token=secret\n10:05 user logged in",
-            "android_metadata": {"package_name": "com.example.app"},
-        },
+    logs_message = _logs_message(
+        "10:00 token=secret\n10:00 app started\n10:05 token=secret\n10:05 user logged in",
+        {"android_metadata": {"package_name": "com.example.app"}},
     )
 
     trufflehog_agent_file.process(logs_message)
