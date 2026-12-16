@@ -123,8 +123,8 @@ def testTruffleHog_whenLogsMessageHasBatchedLines_storeEachLineOnce(
     trufflehog_agent_file.process(msg)
 
     assert agent_persist_mock[trufflehog_agent.LOGS_SET_KEY] == {
-        b"app started",
-        b"user logged in",
+        b'{"line": "app started"}',
+        b'{"line": "user logged in"}',
     }
 
 
@@ -153,6 +153,113 @@ def testTruffleHog_whenLogsMessageTriggersTwoScans_reportsBothScans(
     ]
     assert all(vuln.selector == "v3.report.vulnerability" for vuln in agent_mock)
     assert reported_logs == [{"line 1", "line 2"}, {"line 3", "line 4"}]
+
+
+@pytest.mark.parametrize(
+    ("app_metadata", "expected_asset"),
+    [
+        (
+            {"android_metadata": {"package_name": "com.example.app"}},
+            {"android_store": {"package_name": "com.example.app"}},
+        ),
+        (
+            {"ios_metadata": {"bundle_id": "com.example.app"}},
+            {"ios_store": {"bundle_id": "com.example.app"}},
+        ),
+        (
+            {"harmonyos_metadata": {"bundle_name": "com.example.app"}},
+            {"harmonyos_store": {"bundle_name": "com.example.app"}},
+        ),
+    ],
+)
+def testTruffleHog_whenLogsMessageNamesTheApp_reportsTheSecretOnTheApp(
+    trufflehog_agent_file: trufflehog_agent.TruffleHogAgent,
+    agent_persist_mock: dict[str | bytes, set[bytes]],
+    agent_mock: list[message.Message],
+    mocker: plugin.MockerFixture,
+    app_metadata: dict[str, dict[str, str]],
+    expected_asset: dict[str, dict[str, str]],
+) -> None:
+    mocker.patch(
+        "subprocess.check_output",
+        return_value=b'{"Verified":true,"Raw":"secret","Redacted":"secret","DetectorName":"test"}\n',
+    )
+    logs_message = message.Message.from_data(
+        selector="v3.capture.logs",
+        data={"message": "token=secret", **app_metadata},
+    )
+    scan_done_message = message.Message.from_data(
+        selector="v3.report.event.scan.done", data={}
+    )
+
+    trufflehog_agent_file.process(logs_message)
+    trufflehog_agent_file.process(scan_done_message)
+
+    assert len(agent_mock) == 1
+    assert agent_mock[0].data["vulnerability_location"] == {
+        **expected_asset,
+        "metadata": [{"type": "LOG", "value": "token=secret"}],
+    }
+
+
+def testTruffleHog_whenLogsMessageHasNoApp_reportsTheSecretWithoutAsset(
+    trufflehog_agent_file: trufflehog_agent.TruffleHogAgent,
+    agent_persist_mock: dict[str | bytes, set[bytes]],
+    agent_mock: list[message.Message],
+    mocker: plugin.MockerFixture,
+) -> None:
+    mocker.patch(
+        "subprocess.check_output",
+        return_value=b'{"Verified":true,"Raw":"secret","Redacted":"secret","DetectorName":"test"}\n',
+    )
+    logs_message = message.Message.from_data(
+        selector="v3.capture.logs", data={"message": "token=secret"}
+    )
+    scan_done_message = message.Message.from_data(
+        selector="v3.report.event.scan.done", data={}
+    )
+
+    trufflehog_agent_file.process(logs_message)
+    trufflehog_agent_file.process(scan_done_message)
+
+    assert len(agent_mock) == 1
+    assert agent_mock[0].data["vulnerability_location"] == {
+        "metadata": [{"type": "LOG", "value": "token=secret"}]
+    }
+
+
+def testTruffleHog_whenSameSecretInTwoLogBatches_reportsItWithOneDna(
+    trufflehog_agent_file: trufflehog_agent.TruffleHogAgent,
+    agent_persist_mock: dict[str | bytes, set[bytes]],
+    agent_mock: list[message.Message],
+    mocker: plugin.MockerFixture,
+) -> None:
+    mocker.patch("agent.trufflehog_agent.MAX_LOGS_BATCH_SIZE", 2)
+    mocker.patch(
+        "subprocess.check_output",
+        return_value=b'{"Verified":true,"Raw":"secret","Redacted":"secret","DetectorName":"test"}\n',
+    )
+    logs_message = message.Message.from_data(
+        selector="v3.capture.logs",
+        data={
+            "message": "10:00 token=secret\n10:00 app started\n"
+            "10:05 token=secret\n10:05 user logged in",
+            "android_metadata": {"package_name": "com.example.app"},
+        },
+    )
+
+    trufflehog_agent_file.process(logs_message)
+
+    assert len(agent_mock) == 2
+    assert (
+        agent_mock[0].data["vulnerability_location"]["metadata"]
+        != agent_mock[1].data["vulnerability_location"]["metadata"]
+    )
+    assert agent_mock[0].data["dna"] == agent_mock[1].data["dna"]
+    assert (
+        agent_mock[0].data["dna"]
+        == '{"location": {"android_store": {"package_name": "com.example.app"}, "metadata": []}, "secret_token": "secret", "title": "Secret information stored in the application"}'
+    )
 
 
 def testSubprocessParameter_whenProcessingRequestResponse_beValid(
