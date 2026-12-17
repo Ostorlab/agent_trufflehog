@@ -1,5 +1,6 @@
 """Trufflehog agent."""
 
+import collections
 import json
 import logging
 import os
@@ -52,6 +53,7 @@ ASSETS_CODE_PATH = "/code"
 ASSET_DIRECTORY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 REPOSITORY_SELECTOR = "v3.asset.repository"
 REPOSITORY_ARCHIVE_SELECTOR = "v3.asset.file.repository_archive"
+APP_METADATA_KEYS = ("android_metadata", "ios_metadata", "harmonyos_metadata")
 
 
 logging.basicConfig(
@@ -74,13 +76,65 @@ def _process_file(content: bytes) -> bytes | None:
     return cmd_output
 
 
+def _get_app_metadata(data: dict[str, Any]) -> dict[str, Any]:
+    """The android, ios or harmonyos metadata of a message, empty when it does not name its app."""
+    return {key: data[key] for key in APP_METADATA_KEYS if data.get(key)}
+
+
+def _get_app_asset(
+    app_metadata: dict[str, Any],
+) -> (
+    android_store.AndroidStore
+    | ios_store.IOSStore
+    | harmonyos_store.HarmonyOSStore
+    | None
+):
+    """The store asset of the app named by android, ios or harmonyos metadata, None without one."""
+    package_name = (app_metadata.get("android_metadata") or {}).get("package_name")
+    if package_name is not None and package_name != "":
+        return android_store.AndroidStore(package_name=package_name)
+    bundle_id = (app_metadata.get("ios_metadata") or {}).get("bundle_id")
+    if bundle_id is not None and bundle_id != "":
+        return ios_store.IOSStore(bundle_id=bundle_id)
+    bundle_name = (app_metadata.get("harmonyos_metadata") or {}).get("bundle_name")
+    if bundle_name is not None and bundle_name != "":
+        return harmonyos_store.HarmonyOSStore(bundle_name=bundle_name)
+    return None
+
+
+def _to_buffered_log_line(log_line: str, app_metadata: dict[str, Any]) -> bytes:
+    """A log line as kept in Redis until its batch is scanned.
+
+    It keeps the metadata of its app, since the scan done message that flushes the last batch does not name it.
+    """
+    return json.dumps({"line": log_line, **app_metadata}, sort_keys=True).encode()
+
+
+def _group_buffered_log_lines(
+    buffered_log_lines: set[bytes],
+) -> list[tuple[dict[str, Any], bytes]]:
+    """Join the buffered log lines of each app, so each app's lines are scanned and reported on their own."""
+    log_lines_by_app: dict[str, list[str]] = collections.defaultdict(list)
+    for buffered_log_line in buffered_log_lines:
+        app_metadata = json.loads(buffered_log_line)
+        log_line = app_metadata.pop("line")
+        log_lines_by_app[json.dumps(app_metadata, sort_keys=True)].append(log_line)
+    return [
+        (json.loads(app_metadata), "\n".join(log_lines).encode())
+        for app_metadata, log_lines in log_lines_by_app.items()
+    ]
+
+
 def _prepare_vulnerability_location(
     message: m.Message,
     file_path: str | None,
     content: bytes | None,
+    app_metadata: dict[str, Any] | None = None,
 ) -> vuln_mixin.VulnerabilityLocation | None:
     """Prepare a `VulnerabilityLocation` instance with file path as vulnerability metadata and
     iOS/Android/HarmonyOS asset and their respective identifiers as asset metadata.
+
+    The scanned log lines are located on the app of `app_metadata`, without an asset when it names none.
     """
     asset: (
         domain_name.DomainName
@@ -134,6 +188,7 @@ def _prepare_vulnerability_location(
         message.selector == "v3.capture.logs"
         or message.selector == "v3.report.event.scan.done"
     ):
+        asset = _get_app_asset(app_metadata or {})
         if content is not None:
             metadata.append(
                 vuln_mixin.VulnerabilityLocationMetadata(
@@ -143,19 +198,9 @@ def _prepare_vulnerability_location(
             )
 
     else:
-        package_name = message.data.get("android_metadata", {}).get("package_name")
-        bundle_id = message.data.get("ios_metadata", {}).get("bundle_id")
-        harmony_bundle_name = message.data.get("harmonyos_metadata", {}).get(
-            "bundle_name"
-        )
-        if bundle_id is None and package_name is None and harmony_bundle_name is None:
+        asset = _get_app_asset(message.data)
+        if asset is None:
             return None
-        if bundle_id is not None:
-            asset = ios_store.IOSStore(bundle_id=bundle_id)
-        if package_name is not None:
-            asset = android_store.AndroidStore(package_name=package_name)
-        if harmony_bundle_name is not None:
-            asset = harmonyos_store.HarmonyOSStore(bundle_name=harmony_bundle_name)
 
         metadata.append(
             vuln_mixin.VulnerabilityLocationMetadata(
@@ -310,16 +355,18 @@ class TruffleHogAgent(
 
     def _process_logs(
         self, log_content: bytes | None, force_process: bool = False
-    ) -> tuple[bytes | None, bytes | None]:
+    ) -> list[tuple[bytes | None, bytes, dict[str, Any]]]:
         """Process logs with Redis synchronization.
 
         Args:
-            log_content: The log content to add (empty if forcing processing)
+            log_content: The buffered log line to add (empty if forcing processing)
             force_process: Whether to force processing regardless of batch size
 
         Returns:
-            The scanner output if logs were processed, None otherwise
+            The scanner output, the scanned log lines and the app metadata of each app's lines if logs were
+            processed, an empty list otherwise
         """
+        scanned_logs: list[tuple[bytes | None, bytes, dict[str, Any]]] = []
         try:
             if self._acquire_lock():
                 try:
@@ -332,17 +379,42 @@ class TruffleHogAgent(
                     ):
                         logs = self.set_members(LOGS_SET_KEY)
                         if logs is not None and len(logs) > 0:
-                            combined_content = b"\n".join([log for log in logs])
-                            cmd_output = _process_file(combined_content)
+                            for (
+                                app_metadata,
+                                combined_content,
+                            ) in _group_buffered_log_lines(logs):
+                                scanned_logs.append(
+                                    (
+                                        _process_file(combined_content),
+                                        combined_content,
+                                        app_metadata,
+                                    )
+                                )
                             self.delete(LOGS_SET_KEY)
-                            return cmd_output, combined_content
                 finally:
                     self.delete(LOGS_LOCK_KEY)
         except Exception as e:
             logger.error(f"Failed to process logs: {e}")
             raise
 
-        return None, None
+        return scanned_logs
+
+    def _report_logs_vulnz(
+        self,
+        scanned_logs: list[tuple[bytes | None, bytes, dict[str, Any]]],
+        message: m.Message,
+    ) -> None:
+        """Report the secrets found in each app's log lines on that app."""
+        for cmd_output, combined_content, app_metadata in scanned_logs:
+            if cmd_output is None:
+                continue
+            self._report_vulnz(
+                self._process_scanner_output(cmd_output),
+                message,
+                combined_content,
+                scan_root=None,
+                app_metadata=app_metadata,
+            )
 
     def _report_vulnz(
         self,
@@ -350,6 +422,7 @@ class TruffleHogAgent(
         message: m.Message,
         content: bytes | None,
         scan_root: str | None,
+        app_metadata: dict[str, Any] | None = None,
     ) -> None:
         for vuln in vulnz:
             secret_token = vuln.get("Raw") or vuln.get("Redacted")
@@ -375,6 +448,7 @@ class TruffleHogAgent(
                 message=message,
                 file_path=path,
                 content=content,
+                app_metadata=app_metadata,
             )
 
             if vuln.get("Verified") is True:
@@ -419,7 +493,6 @@ class TruffleHogAgent(
         logger.debug("Processing input and Starting trufflehog.")
 
         cmd_output: bytes | None = None
-        combined_content: bytes | None = b""
         scan_root: str | None = None
         if message.selector.startswith("v3.asset.link"):
             link = message.data.get("url", "")
@@ -514,26 +587,24 @@ class TruffleHogAgent(
         elif message.selector.startswith("v3.capture.logs"):
             content = message.data.get("message", "")
             if content is not None:
+                app_metadata = _get_app_metadata(message.data)
                 # The log collector sends up to 500 device log lines per message, joined
                 # with a new line. Each line is stored on its own as before batching.
                 for log_line in content.split("\n"):
                     if len(log_line) == 0:
                         continue
-                    line_output, line_content = self._process_logs(
-                        log_line.encode("utf-8"), force_process=False
+                    # Report each scan right away, so a second scan in the same message can't drop its findings.
+                    self._report_logs_vulnz(
+                        self._process_logs(
+                            _to_buffered_log_line(log_line, app_metadata),
+                            force_process=False,
+                        ),
+                        message,
                     )
-                    if line_output is not None:
-                        # Report each scan right away, so a second scan in the same message can't drop its findings.
-                        self._report_vulnz(
-                            self._process_scanner_output(line_output),
-                            message,
-                            line_content,
-                            scan_root,
-                        )
         elif message.selector == "v3.report.event.scan.done":
             logger.info("Processing scan done message.")
-            cmd_output, combined_content = self._process_logs(
-                log_content=None, force_process=True
+            self._report_logs_vulnz(
+                self._process_logs(log_content=None, force_process=True), message
             )
         elif message.selector.startswith("v3.capture.request_response"):
             response = message.data.get("response", {})
@@ -551,7 +622,7 @@ class TruffleHogAgent(
 
         secrets = self._process_scanner_output(cmd_output)
 
-        self._report_vulnz(secrets, message, combined_content, scan_root)
+        self._report_vulnz(secrets, message, None, scan_root)
 
 
 def _compute_dna(
@@ -571,6 +642,13 @@ def _compute_dna(
 
     if vuln_location is not None:
         location_dict: dict[str, Any] = vuln_location.to_dict()
+        # The LOG metadata holds the whole batch of scanned log lines, which changes from one batch to the next,
+        # so the same secret logged in two batches keeps one DNA.
+        location_dict["metadata"] = [
+            metadata
+            for metadata in location_dict["metadata"]
+            if metadata["type"] != vuln_mixin.MetadataType.LOG.name
+        ]
         sorted_location_dict = _sort_dict(location_dict)
         dna_data["location"] = sorted_location_dict
 
