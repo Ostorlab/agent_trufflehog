@@ -4,7 +4,7 @@ import json
 import logging
 import os
 import re
-from typing import Any
+from typing import Any, cast
 from urllib import parse
 
 import magic
@@ -161,6 +161,95 @@ def escape_backtick(text: str) -> str:
         The modified text with backticks escaped.
     """
     return text.replace("`", r"\`")
+
+
+# A GCP service-account email identifies a service account principal. It is not
+# key material; TruffleHog's GCP detector reports this email as ``Raw`` while
+# keeping the service-account credential JSON in ``RawV2`` / ``SecretParts``.
+_GCP_SERVICE_ACCOUNT_EMAIL_PATTERN = re.compile(
+    r"^[a-z0-9][a-z0-9-]*@(?:[a-z0-9-]+\.)+gserviceaccount\.com$"
+)
+_GCP_PRIVATE_KEY_FIELD = "private_key"
+
+
+def is_gcp_service_account_email(token: str) -> bool:
+    """Report whether ``token`` is a GCP service-account email address.
+
+    Args:
+        token: The secret token reported by TruffleHog.
+
+    Returns:
+        True when the token has the shape of a GCP service-account email, False
+        otherwise.
+    """
+    return _GCP_SERVICE_ACCOUNT_EMAIL_PATTERN.fullmatch(token) is not None
+
+
+def _parse_gcp_credential_json(value: object) -> dict[str, Any] | None:
+    """Parse a GCP credential JSON value, returning None when it is not valid."""
+    if isinstance(value, str) is False:
+        return None
+    credential_json = cast(str, value)
+    if len(credential_json) == 0:
+        return None
+    try:
+        decoded = json.loads(credential_json)
+    except (ValueError, RecursionError):
+        return None
+    if isinstance(decoded, dict) is False:
+        return None
+    return cast(dict[str, Any], decoded)
+
+
+def gcp_finding_has_private_key(finding: dict[str, Any]) -> bool:
+    """Report whether a TruffleHog GCP finding carries private-key material.
+
+    TruffleHog's GCP detector sets ``Raw`` to the service-account email and
+    stores the complete service-account credential JSON in ``RawV2`` and
+    ``SecretParts["key"]``. A service-account email alone is an identity, not a
+    secret; only a non-empty ``private_key`` in the credential is key material.
+
+    Args:
+        finding: One TruffleHog finding dictionary.
+
+    Returns:
+        True when ``RawV2`` or ``SecretParts["key"]`` contains a GCP credential
+        JSON with a non-empty ``private_key``, False otherwise.
+    """
+    credential_values: list[object] = [finding.get("RawV2")]
+    secret_parts = finding.get("SecretParts")
+    if isinstance(secret_parts, dict):
+        credential_values.append(secret_parts.get("key"))
+    for credential_value in credential_values:
+        credentials = _parse_gcp_credential_json(credential_value)
+        if credentials is None:
+            continue
+        private_key = credentials.get(_GCP_PRIVATE_KEY_FIELD)
+        if isinstance(private_key, str) and len(private_key.strip()) > 0:
+            return True
+    return False
+
+
+def is_gcp_service_account_email_only_finding(finding: dict[str, Any]) -> bool:
+    """Report whether a GCP finding only names a service-account email.
+
+    Args:
+        finding: One TruffleHog finding dictionary.
+
+    Returns:
+        True when the finding is from the GCP detector, its reported token is a
+        GCP service-account email, and its credential JSON has no non-empty
+        private key, False otherwise.
+    """
+    if finding.get("DetectorName") != "GCP":
+        return False
+    secret_token = finding.get("Raw") or finding.get("Redacted")
+    if isinstance(secret_token, str) is False:
+        return False
+    token = cast(str, secret_token)
+    if is_gcp_service_account_email(token) is False:
+        return False
+    return gcp_finding_has_private_key(finding) is False
 
 
 def get_file_type(filename: str, file_content: bytes) -> str:

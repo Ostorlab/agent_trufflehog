@@ -429,10 +429,17 @@ class TruffleHogAgent(
             if secret_token is None:
                 logger.error("Trying to emit a vulnerability with no secret: %s", vuln)
                 continue
+            secret_type = vuln.get("DetectorName")
+            if utils.is_gcp_service_account_email_only_finding(vuln) is True:
+                logger.info(
+                    "Skipping GCP finding %r: service-account email carries no "
+                    "private-key material.",
+                    secret_token,
+                )
+                continue
             secret_token = utils.escape_backtick(secret_token)
             logger.info("Secret found : %s.", vuln["Redacted"])
             technical_detail = f"""Secret `{secret_token}` """
-            secret_type = vuln.get("DetectorName")
             if secret_type is not None:
                 technical_detail += f"""of type `{secret_type}` """
             path = message.data.get("path")
@@ -466,6 +473,11 @@ class TruffleHogAgent(
 
     def _process_scanner_output(self, output: bytes) -> list[dict[str, Any]]:
         secrets = utils.load_newline_json(output)
+        secrets = [
+            secret
+            for secret in secrets
+            if utils.is_gcp_service_account_email_only_finding(secret) is False
+        ]
         secrets = utils.prune_reports(secrets)
         return secrets
 

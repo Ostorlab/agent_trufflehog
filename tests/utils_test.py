@@ -1,5 +1,7 @@
 """Unittest for helper funstions"""
 
+from typing import Any
+
 import pytest
 
 from agent import utils
@@ -102,6 +104,113 @@ def testPruneReports_always_dedupCorrectly() -> None:
 def testEscapeBacktick_always_returnExpectedText() -> None:
     token_with_backtick = "SomeSecret`super`"
     assert utils.escape_backtick(token_with_backtick) == "SomeSecret\\`super\\`"
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "vault-service-account@api-project-609180564266.iam.gserviceaccount.com",
+        "service-account@my-project.iam.gserviceaccount.com",
+        "my-project@appspot.gserviceaccount.com",
+    ],
+)
+def testIsGcpServiceAccountEmail_whenServiceAccountEmail_returnsTrue(
+    token: str,
+) -> None:
+    assert utils.is_gcp_service_account_email(token) is True
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "user@example.com",
+        "vault-service-account@api-project-609180564266.iam.gserviceaccount.com.evil.com",
+        "Vault-Service-Account@api-project-609180564266.iam.gserviceaccount.com",
+        "-----BEGIN PRIVATE KEY-----",
+        "",
+    ],
+)
+def testIsGcpServiceAccountEmail_whenNotServiceAccountEmail_returnsFalse(
+    token: str,
+) -> None:
+    assert utils.is_gcp_service_account_email(token) is False
+
+
+def testGcpFindingHasPrivateKey_whenRawV2CarriesPrivateKey_returnsTrue() -> None:
+    finding = {
+        "RawV2": '{"type":"service_account","private_key":"-----BEGIN PRIVATE KEY-----"}'
+    }
+
+    assert utils.gcp_finding_has_private_key(finding) is True
+
+
+def testGcpFindingHasPrivateKey_whenSecretPartsCarriesPrivateKey_returnsTrue() -> None:
+    finding = {"SecretParts": {"key": '{"private_key":"-----BEGIN PRIVATE KEY-----"}'}}
+
+    assert utils.gcp_finding_has_private_key(finding) is True
+
+
+@pytest.mark.parametrize(
+    "finding",
+    [
+        {},
+        {"RawV2": ""},
+        {"RawV2": "not-json"},
+        {"RawV2": "[]"},
+        {"RawV2": '{"private_key":""}'},
+        {"RawV2": '{"private_key":"   "}'},
+        {"SecretParts": "not-a-mapping"},
+    ],
+)
+def testGcpFindingHasPrivateKey_whenNoPrivateKey_returnsFalse(
+    finding: dict[str, Any],
+) -> None:
+    assert utils.gcp_finding_has_private_key(finding) is False
+
+
+@pytest.mark.parametrize(
+    ("finding", "expected"),
+    [
+        (
+            {
+                "DetectorName": "GCP",
+                "Raw": "service@project.iam.gserviceaccount.com",
+            },
+            True,
+        ),
+        (
+            {
+                "DetectorName": "GCP",
+                "Raw": "service@project.iam.gserviceaccount.com",
+                "RawV2": '{"private_key":"-----BEGIN PRIVATE KEY-----"}',
+            },
+            False,
+        ),
+        (
+            {
+                "DetectorName": "URI",
+                "Raw": "service@project.iam.gserviceaccount.com",
+            },
+            False,
+        ),
+        (
+            {
+                "DetectorName": "GCP",
+                "Raw": "-----BEGIN PRIVATE KEY-----",
+            },
+            False,
+        ),
+        (
+            {"DetectorName": "GCP"},
+            False,
+        ),
+    ],
+)
+def testIsGcpServiceAccountEmailOnlyFinding_whenFindingClassified_expectedResult(
+    finding: dict[str, Any],
+    expected: bool,
+) -> None:
+    assert utils.is_gcp_service_account_email_only_finding(finding) is expected
 
 
 @pytest.mark.parametrize(
