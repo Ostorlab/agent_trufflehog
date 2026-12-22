@@ -120,6 +120,50 @@ def testTruffleHog_whenGCPDetectorMatchesServiceAccountEmailWithEmptyPrivateKey_
     assert len(agent_mock) == 0
 
 
+def testTruffleHog_whenKeylessGCPFindingPrecedesKeyedFinding_reportsKeyedFinding(
+    trufflehog_agent_file: trufflehog_agent.TruffleHogAgent,
+    agent_persist_mock: dict[str | bytes, str | bytes],
+    mocker: plugin.MockerFixture,
+    agent_mock: list[message.Message],
+) -> None:
+    """A keyless email-only result cannot shadow a keyed result with the same Raw."""
+    email = "vault-service-account@api-project-609180564266.iam.gserviceaccount.com"
+    keyless_finding = {
+        "DetectorName": "GCP",
+        "Verified": True,
+        "Raw": email,
+        "Redacted": email,
+    }
+    keyed_finding = {
+        "DetectorName": "GCP",
+        "Verified": True,
+        "Raw": email,
+        "Redacted": email,
+        "RawV2": json.dumps(
+            {"type": "service_account", "private_key": "-----BEGIN PRIVATE KEY-----"}
+        ),
+    }
+    mocker.patch(
+        "subprocess.check_output",
+        return_value=(
+            json.dumps(keyless_finding) + "\n" + json.dumps(keyed_finding) + "\n"
+        ).encode(),
+    )
+    msg = message.Message.from_data(
+        selector="v3.asset.file",
+        data={
+            "content": b"some file content",
+            "path": "vault/vault-sa-file-secret.yml",
+        },
+    )
+
+    trufflehog_agent_file.process(msg)
+
+    assert len(agent_mock) == 1
+    assert agent_mock[0].selector == "v3.report.vulnerability"
+    assert agent_mock[0].data.get("risk_rating") == "HIGH"
+
+
 def testTruffleHog_whenNonGCPDetectorMatchesServiceAccountEmail_stillReports(
     trufflehog_agent_file: trufflehog_agent.TruffleHogAgent,
     agent_persist_mock: dict[str | bytes, str | bytes],

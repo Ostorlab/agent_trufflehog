@@ -169,6 +169,51 @@ def testGcpFindingHasPrivateKey_whenNoPrivateKey_returnsFalse(
 
 
 @pytest.mark.parametrize(
+    ("finding", "expected"),
+    [
+        (
+            {
+                "DetectorName": "GCP",
+                "Raw": "service@project.iam.gserviceaccount.com",
+            },
+            True,
+        ),
+        (
+            {
+                "DetectorName": "GCP",
+                "Raw": "service@project.iam.gserviceaccount.com",
+                "RawV2": '{"private_key":"-----BEGIN PRIVATE KEY-----"}',
+            },
+            False,
+        ),
+        (
+            {
+                "DetectorName": "URI",
+                "Raw": "service@project.iam.gserviceaccount.com",
+            },
+            False,
+        ),
+        (
+            {
+                "DetectorName": "GCP",
+                "Raw": "-----BEGIN PRIVATE KEY-----",
+            },
+            False,
+        ),
+        (
+            {"DetectorName": "GCP"},
+            False,
+        ),
+    ],
+)
+def testIsGcpServiceAccountEmailOnlyFinding_whenFindingClassified_expectedResult(
+    finding: dict[str, Any],
+    expected: bool,
+) -> None:
+    assert utils.is_gcp_service_account_email_only_finding(finding) is expected
+
+
+@pytest.mark.parametrize(
     "path,content,type",
     [
         (

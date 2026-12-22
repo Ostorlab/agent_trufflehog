@@ -230,6 +230,28 @@ def gcp_finding_has_private_key(finding: dict[str, Any]) -> bool:
     return False
 
 
+def is_gcp_service_account_email_only_finding(finding: dict[str, Any]) -> bool:
+    """Report whether a GCP finding only names a service-account email.
+
+    Args:
+        finding: One TruffleHog finding dictionary.
+
+    Returns:
+        True when the finding is from the GCP detector, its reported token is a
+        GCP service-account email, and its credential JSON has no non-empty
+        private key, False otherwise.
+    """
+    if finding.get("DetectorName") != "GCP":
+        return False
+    secret_token = finding.get("Raw") or finding.get("Redacted")
+    if isinstance(secret_token, str) is False:
+        return False
+    token = cast(str, secret_token)
+    if is_gcp_service_account_email(token) is False:
+        return False
+    return gcp_finding_has_private_key(finding) is False
+
+
 def get_file_type(filename: str, file_content: bytes) -> str:
     """Method responsible for getting the file type.
     Args:
